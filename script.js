@@ -1,10 +1,34 @@
-'use strict';
+import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.12.5/firebase-app.js';
+import {
+  getDatabase,
+  ref,
+  set,
+  get,
+  update,
+  onValue,
+  onDisconnect,
+  remove
+} from 'https://www.gstatic.com/firebasejs/10.12.5/firebase-database.js';
+
+const firebaseConfig = {
+  apiKey: 'AIzaSyAQMDDHn_-9pbpJ1maGlCLWn-orOUEGlW4',
+  authDomain: 'unoo-290a3.firebaseapp.com',
+  databaseURL: 'https://unoo-290a3-default-rtdb.firebaseio.com',
+  projectId: 'unoo-290a3',
+  storageBucket: 'unoo-290a3.firebasestorage.app',
+  messagingSenderId: '121337616353',
+  appId: '1:121337616353:web:70774169d3aaa093c8a4a0',
+  measurementId: 'G-WN85WPS5JN'
+};
+
+const firebaseApp = initializeApp(firebaseConfig);
+const db = getDatabase(firebaseApp, firebaseConfig.databaseURL);
 
 /* =========================================================
    1. CENTRALIZED GAME STATE SCHEMA
 ========================================================= */
 const gameState = {
-  mode: 'ai', // 'ai' | 'pass_and_play'
+  mode: 'ai', // 'ai' | 'pass_and_play' | 'online'
   difficulty: 'medium', // 'easy' | 'medium' | 'hard'
   playerCount: 4, // 2, 3, or 4
   houseRules: {
@@ -53,15 +77,23 @@ const runtime = {
   statusIsPenalty: false,
   stats: loadStats(),
   online: {
-    ws: null,
-    wsUrl: '',
     roomCode: null,
     hostId: null,
     myPlayerId: null,
     myPlayerIndex: 0,
     maxPlayers: 4,
     deckCount: 108,
-    lastSummaryStamp: null
+    myHand: [],
+    roomData: null,
+    unsubRoom: null,
+    unsubHand: null,
+    disconnectRef: null,
+    uiTimerInterval: null,
+    graceRenderTimeout: null,
+    autoPlayTimeout: null,
+    lastEventId: null,
+    lastSummaryStamp: null,
+    isBusy: false
   }
 };
 
@@ -265,7 +297,6 @@ const dom = {
   difficultyGroup: document.getElementById('difficulty-group'),
   onlineSetupGroup: document.getElementById('online-setup-group'),
   onlinePlayerName: document.getElementById('online-player-name'),
-  wsServerUrl: document.getElementById('ws-server-url'),
   createRoomBtn: document.getElementById('create-room-btn'),
   joinRoomCode: document.getElementById('join-room-code'),
   joinRoomBtn: document.getElementById('join-room-btn'),
@@ -332,6 +363,7 @@ const dom = {
   lobbyPlayersList: document.getElementById('lobby-players-list'),
   lobbyWaitingMsg: document.getElementById('lobby-waiting-msg'),
   lobbyStartBtn: document.getElementById('lobby-start-btn'),
+  lobbyReadyBtn: document.getElementById('lobby-ready-btn'),
   lobbyLeaveBtn: document.getElementById('lobby-leave-btn')
 };
 
@@ -748,7 +780,7 @@ function playCardFromHand(playerIndex, cardId) {
 
   if (gameState.mode === 'online') {
     if (playerIndex !== runtime.online.myPlayerIndex) return;
-    sendOnlineMessage({ type: 'play_card', cardId });
+    playOnlineCard(cardId);
     return;
   }
 
@@ -895,7 +927,7 @@ function handleHumanColorSelection(color) {
   if (gameState.mode === 'online') {
     if (gameState.status !== 'awaiting_color') return;
     dom.colorPickerModal.hidden = true;
-    sendOnlineMessage({ type: 'pick_color', color });
+    pickOnlineWildColor(color);
     return;
   }
   if (gameState.status !== 'awaiting_color' || !runtime.pendingWild) return;
@@ -951,7 +983,7 @@ function handleHumanDrawClick() {
 
   if (gameState.mode === 'online') {
     if (gameState.currentTurnIndex !== runtime.online.myPlayerIndex) return;
-    sendOnlineMessage({ type: 'draw_card' });
+    drawOnlineCard();
     return;
   }
 
@@ -1038,8 +1070,9 @@ function handleHumanDrawClick() {
 function playDrawnPromptCard() {
   if (!runtime.drawnPrompt || gameState.status !== 'playing') return;
   if (gameState.mode === 'online') {
+    const cardId = runtime.drawnPrompt.card.id;
     runtime.drawnPrompt = null;
-    sendOnlineMessage({ type: 'play_drawn_card' });
+    playOnlineCard(cardId);
     return;
   }
   const { playerIndex, card } = runtime.drawnPrompt;
@@ -1051,7 +1084,7 @@ function keepAndPassDrawnCard() {
   if (!runtime.drawnPrompt || gameState.status !== 'playing') return;
   if (gameState.mode === 'online') {
     runtime.drawnPrompt = null;
-    sendOnlineMessage({ type: 'keep_drawn_card' });
+    keepOnlineDrawnCard();
     return;
   }
   const { playerIndex } = runtime.drawnPrompt;
@@ -1120,7 +1153,7 @@ function handleDroppedToOneCard(player) {
 function handleUnoShoutClick() {
   if (gameState.status !== 'playing') return;
   if (gameState.mode === 'online') {
-    sendOnlineMessage({ type: 'call_uno' });
+    callOnlineUno();
     return;
   }
   const viewerIdx = getViewerPlayerIndex();
@@ -1155,7 +1188,7 @@ function handleUnoShoutClick() {
 function catchPlayerWithoutUno(targetPlayerId, customMsg) {
   if (gameState.status === 'round_over' || gameState.status === 'menu') return;
   if (gameState.mode === 'online') {
-    sendOnlineMessage({ type: 'catch_uno', targetPlayerId });
+    catchOnlineUno(targetPlayerId);
     return;
   }
   const target = gameState.players.find((p) => p.id === targetPlayerId);
@@ -1394,29 +1427,9 @@ function endRound(winner) {
   dom.roundOverModal.hidden = false;
 }
 
-function closeOnlineSocket() {
-  if (runtime.online.ws) {
-    try {
-      runtime.online.ws.onclose = null;
-      runtime.online.ws.onerror = null;
-      runtime.online.ws.onmessage = null;
-      runtime.online.ws.close();
-    } catch (_) {
-      // Ignore socket close error
-    }
-    runtime.online.ws = null;
-  }
-  runtime.online.roomCode = null;
-  runtime.online.hostId = null;
-  runtime.online.myPlayerId = null;
-  runtime.online.myPlayerIndex = 0;
-  runtime.online.lastSummaryStamp = null;
-}
-
-function exitToMenu() {
-  if (gameState.mode === 'online' && runtime.online.ws) {
-    sendOnlineMessage({ type: 'leave_room' });
-    closeOnlineSocket();
+async function exitToMenu() {
+  if (gameState.mode === 'online' && runtime.online.roomCode) {
+    await leaveOnlineRoom();
   }
   clearAllAsyncWork();
   gameState.status = 'menu';
@@ -1765,16 +1778,35 @@ function capitalize(str) {
 }
 
 /* =========================================================
-   14. ONLINE MULTIPLAYER WEBSOCKET CLIENT
+   14. FIREBASE REALTIME DATABASE MULTIPLAYER ENGINE
 ========================================================= */
-function getDefaultWsUrl() {
-  if (window.location && window.location.protocol === 'https:') {
-    return `wss://${window.location.host}`;
+function toArray(val) {
+  if (!val) return [];
+  if (Array.isArray(val)) return val.filter((x) => x !== undefined && x !== null);
+  if (typeof val === 'object') {
+    return Object.keys(val)
+      .sort((a, b) => Number(a) - Number(b))
+      .map((k) => val[k])
+      .filter((x) => x !== undefined && x !== null);
   }
-  if (window.location && window.location.protocol === 'http:' && window.location.host) {
-    return `ws://${window.location.host}`;
+  return [];
+}
+
+function generateRoomCode() {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let code = '';
+  for (let i = 0; i < 6; i++) {
+    code += chars[Math.floor(Math.random() * chars.length)];
   }
-  return 'ws://localhost:3000';
+  return code;
+}
+
+function makeEvent(sound = null, seatToast = null) {
+  return {
+    id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    sound: sound || null,
+    seatToast: seatToast || null
+  };
 }
 
 function setOnlineStatus(message, isError = false) {
@@ -1782,149 +1814,1123 @@ function setOnlineStatus(message, isError = false) {
   dom.onlineStatusMsg.classList.toggle('error', isError);
 }
 
-function sendOnlineMessage(payload) {
-  const ws = runtime.online.ws;
-  if (!ws || ws.readyState !== WebSocket.OPEN) return false;
-  ws.send(JSON.stringify(payload));
-  return true;
+function cleanupOnlineSession() {
+  if (runtime.online.unsubRoom) {
+    runtime.online.unsubRoom();
+    runtime.online.unsubRoom = null;
+  }
+  if (runtime.online.unsubHand) {
+    runtime.online.unsubHand();
+    runtime.online.unsubHand = null;
+  }
+  if (runtime.online.uiTimerInterval) {
+    clearInterval(runtime.online.uiTimerInterval);
+    runtime.online.uiTimerInterval = null;
+  }
+  if (runtime.online.graceRenderTimeout) {
+    clearTimeout(runtime.online.graceRenderTimeout);
+    runtime.online.graceRenderTimeout = null;
+  }
+  if (runtime.online.autoPlayTimeout) {
+    clearTimeout(runtime.online.autoPlayTimeout);
+    runtime.online.autoPlayTimeout = null;
+  }
+  if (runtime.online.disconnectRef) {
+    onDisconnect(runtime.online.disconnectRef).cancel().catch(() => {});
+    runtime.online.disconnectRef = null;
+  }
+  runtime.online.roomCode = null;
+  runtime.online.hostId = null;
+  runtime.online.myPlayerId = null;
+  runtime.online.myPlayerIndex = 0;
+  runtime.online.myHand = [];
+  runtime.online.roomData = null;
+  runtime.online.lastEventId = null;
+  runtime.online.lastSummaryStamp = null;
+  runtime.online.isBusy = false;
 }
 
-function connectAndSendOnline(initialPayload) {
-  const targetUrl = (dom.wsServerUrl.value || '').trim() || getDefaultWsUrl();
-
-  if (
-    runtime.online.ws &&
-    runtime.online.ws.readyState === WebSocket.OPEN &&
-    runtime.online.wsUrl === targetUrl
-  ) {
-    sendOnlineMessage(initialPayload);
-    return;
+function registerPlayerDisconnectHook(code, playerIdx) {
+  if (runtime.online.disconnectRef) {
+    onDisconnect(runtime.online.disconnectRef).cancel().catch(() => {});
   }
+  const connRef = ref(db, `rooms/${code}/players/${playerIdx}/connected`);
+  runtime.online.disconnectRef = connRef;
+  onDisconnect(connRef).set(false).catch(() => {});
+}
 
-  closeOnlineSocket();
-  setOnlineStatus('Connecting to multiplayer server...');
+function subscribeToFirebaseRoom(code, myPlayerId) {
+  const roomRef = ref(db, `rooms/${code}`);
+  const handRef = ref(db, `privateHands/${code}/${myPlayerId}`);
 
-  let ws;
-  try {
-    ws = new WebSocket(targetUrl);
-  } catch (_) {
-    setOnlineStatus('Invalid WebSocket server URL.', true);
-    return;
-  }
-
-  runtime.online.ws = ws;
-  runtime.online.wsUrl = targetUrl;
-
-  ws.onopen = () => {
-    setOnlineStatus('Connected!');
-    ws.send(JSON.stringify(initialPayload));
-  };
-
-  ws.onmessage = (event) => {
-    let msg;
-    try {
-      msg = JSON.parse(event.data);
-    } catch (_) {
-      return;
-    }
-
-    if (msg.type === 'error') {
-      setOnlineStatus(msg.message || 'Server error.', true);
+  runtime.online.unsubHand = onValue(handRef, (snap) => {
+    const val = snap.val();
+    const cards = toArray(val?.cards);
+    runtime.online.myHand = cards;
+    if (gameState.mode === 'online' && gameState.players[runtime.online.myPlayerIndex]) {
+      gameState.players[runtime.online.myPlayerIndex].hand = cards;
       if (gameState.status !== 'menu') {
-        setStatusBanner(msg.message || 'Action rejected.', true);
-        renderCenterArena();
+        renderAll();
       }
+    }
+  });
+
+  runtime.online.unsubRoom = onValue(
+    roomRef,
+    (snap) => {
+      const room = snap.val();
+      if (!room) {
+        cleanupOnlineSession();
+        if (gameState.mode === 'online') {
+          setOnlineStatus('Room was closed.', true);
+          dom.onlineLobbyModal.hidden = true;
+          dom.roundOverModal.hidden = true;
+          dom.colorPickerModal.hidden = true;
+          dom.gameScreen.hidden = true;
+          dom.gameScreen.classList.remove('active');
+          dom.menuScreen.hidden = false;
+          dom.menuScreen.classList.add('active');
+          gameState.status = 'menu';
+        }
+        return;
+      }
+      applyFirebaseRoomState(room);
+    },
+    (err) => {
+      setOnlineStatus(`Firebase sync error: ${err.message}`, true);
+    }
+  );
+}
+
+async function createOnlineRoom(playerName, maxPlayers, houseRules) {
+  cleanupOnlineSession();
+  setOnlineStatus('Creating room...');
+
+  try {
+    let code = generateRoomCode();
+    const existing = await get(ref(db, `rooms/${code}`));
+    if (existing.exists()) {
+      code = generateRoomCode();
+    }
+
+    const hostPlayer = {
+      id: 0,
+      name: playerName,
+      avatar: HUMAN_AVATARS[0],
+      isHost: true,
+      ready: true,
+      connected: true,
+      cardCount: 0,
+      saidUno: false,
+      score: 0
+    };
+
+    const initialRoom = {
+      code,
+      hostId: 0,
+      maxPlayers,
+      houseRules: {
+        stacking: Boolean(houseRules.stacking),
+        drawUntilPlayable: Boolean(houseRules.drawUntilPlayable)
+      },
+      status: 'lobby',
+      players: [hostPlayer],
+      deck: [],
+      discardTop: [],
+      discardUnder: [],
+      currentTurnIndex: 0,
+      direction: 1,
+      activeColor: 'red',
+      pendingDrawCount: 0,
+      turnStartedAt: Date.now(),
+      unoGracePlayerId: null,
+      unoGraceUntil: 0,
+      drawnPrompt: null,
+      pendingWild: null,
+      roundSummary: null,
+      statusMessage: 'Waiting for players...',
+      statusIsPenalty: false,
+      lastEvent: makeEvent()
+    };
+
+    await set(ref(db, `rooms/${code}`), initialRoom);
+    await set(ref(db, `privateHands/${code}/0`), { cards: [] });
+
+    runtime.online.roomCode = code;
+    runtime.online.myPlayerId = 0;
+    runtime.online.myPlayerIndex = 0;
+    gameState.mode = 'online';
+
+    subscribeToFirebaseRoom(code, 0);
+    registerPlayerDisconnectHook(code, 0);
+  } catch (err) {
+    setOnlineStatus(`Failed to create room: ${err.message}`, true);
+  }
+}
+
+async function joinOnlineRoom(playerName, code) {
+  cleanupOnlineSession();
+  setOnlineStatus(`Joining room ${code}...`);
+
+  try {
+    const roomSnap = await get(ref(db, `rooms/${code}`));
+    if (!roomSnap.exists()) {
+      setOnlineStatus(`Room "${code}" not found.`, true);
       return;
     }
 
-    if (msg.type === 'invalid_move') {
-      soundEngine.playInvalid();
-      setStatusBanner('Card does not match active color, value, or stack!', true);
-      renderCenterArena();
+    const room = roomSnap.val();
+    if (room.status !== 'lobby') {
+      setOnlineStatus('Match already in progress.', true);
       return;
     }
 
-    if (msg.type === 'room_state' && msg.room) {
-      applyOnlineRoomState(msg.room, msg.eventSound, msg.seatToast);
+    const players = toArray(room.players);
+    const maxPlayers = Number(room.maxPlayers) || 4;
+    if (players.length >= maxPlayers) {
+      setOnlineStatus('Room is already full.', true);
+      return;
     }
+
+    const newId = players.reduce((m, p) => Math.max(m, Number(p.id) || 0), -1) + 1;
+    const newIndex = players.length;
+    const guestPlayer = {
+      id: newId,
+      name: playerName,
+      avatar: HUMAN_AVATARS[newIndex % HUMAN_AVATARS.length],
+      isHost: false,
+      ready: false,
+      connected: true,
+      cardCount: 0,
+      saidUno: false,
+      score: 0
+    };
+
+    players.push(guestPlayer);
+    await set(ref(db, `privateHands/${code}/${newId}`), { cards: [] });
+    await update(ref(db, `rooms/${code}`), {
+      players,
+      lastEvent: makeEvent()
+    });
+
+    runtime.online.roomCode = code;
+    runtime.online.myPlayerId = newId;
+    runtime.online.myPlayerIndex = newIndex;
+    gameState.mode = 'online';
+
+    subscribeToFirebaseRoom(code, newId);
+    registerPlayerDisconnectHook(code, newIndex);
+  } catch (err) {
+    setOnlineStatus(`Failed to join room: ${err.message}`, true);
+  }
+}
+
+async function toggleLobbyReady() {
+  const code = runtime.online.roomCode;
+  const room = runtime.online.roomData;
+  if (!code || !room || room.status !== 'lobby') return;
+
+  const idx = runtime.online.myPlayerIndex;
+  const players = toArray(room.players);
+  if (!players[idx]) return;
+
+  const nextReady = !players[idx].ready;
+  await set(ref(db, `rooms/${code}/players/${idx}/ready`), nextReady);
+}
+
+async function startOnlineRound(preserveScores = false) {
+  const code = runtime.online.roomCode;
+  const room = runtime.online.roomData;
+  if (!code || !room) return;
+
+  const players = toArray(room.players);
+  if (players.length < 2) {
+    setOnlineStatus('Need at least 2 players to start.', true);
+    return;
+  }
+
+  let deck = buildDeck();
+  const handWrites = {};
+  const updatedPlayers = players.map((p) => {
+    const hand = [];
+    for (let i = 0; i < 7; i++) {
+      if (deck.length > 0) hand.push(deck.pop());
+    }
+    handWrites[`privateHands/${code}/${p.id}`] = { cards: hand };
+    return {
+      ...p,
+      cardCount: hand.length,
+      saidUno: false,
+      ready: true,
+      score: preserveScores ? p.score || 0 : 0
+    };
+  });
+
+  let firstCard = deck.pop();
+  while (firstCard && firstCard.value === 'wild4') {
+    deck.unshift(firstCard);
+    deck = shuffleDeck(deck);
+    firstCard = deck.pop();
+  }
+  firstCard.rotation = randomDiscardRotation();
+
+  let status = 'playing';
+  let activeColor = firstCard.color === 'wild' ? 'red' : firstCard.color;
+  let direction = 1;
+  let currentTurnIndex = 0;
+  let pendingWild = null;
+  let statusMessage = `${updatedPlayers[0].name}'s turn!`;
+  let sound = 'slide';
+  let seatToast = null;
+
+  const stepFrom0 = (steps, dir) =>
+    (((0 + steps * dir) % updatedPlayers.length) + updatedPlayers.length) %
+    updatedPlayers.length;
+
+  if (firstCard.value === 'wild') {
+    status = 'awaiting_color';
+    pendingWild = { type: 'initial', card: firstCard, playerIndex: 0 };
+    statusMessage = `${updatedPlayers[0].name} chooses the starting color!`;
+  } else if (firstCard.value === 'skip') {
+    seatToast = { playerId: updatedPlayers[0].id, text: 'SKIPPED!' };
+    statusMessage = `Starting Skip! ${updatedPlayers[0].name} is skipped.`;
+    currentTurnIndex = stepFrom0(1, direction);
+  } else if (firstCard.value === 'reverse') {
+    direction = -1;
+    seatToast = { playerId: updatedPlayers[0].id, text: 'REVERSED!' };
+    statusMessage = 'Starting Reverse! Play goes counter-clockwise.';
+    currentTurnIndex = stepFrom0(1, direction);
+  } else if (firstCard.value === 'draw2') {
+    const p0Hand = handWrites[`privateHands/${code}/${updatedPlayers[0].id}`].cards;
+    for (let i = 0; i < 2; i++) {
+      if (deck.length > 0) p0Hand.push(deck.pop());
+    }
+    updatedPlayers[0].cardCount = p0Hand.length;
+    seatToast = { playerId: updatedPlayers[0].id, text: '+2!' };
+    statusMessage = `Starting +2! ${updatedPlayers[0].name} draws 2 and loses turn.`;
+    sound = 'penalty';
+    currentTurnIndex = stepFrom0(1, direction);
+  }
+
+  const rootUpdates = {
+    ...handWrites,
+    [`rooms/${code}/status`]: status,
+    [`rooms/${code}/players`]: updatedPlayers,
+    [`rooms/${code}/deck`]: deck,
+    [`rooms/${code}/discardTop`]: [firstCard],
+    [`rooms/${code}/discardUnder`]: [],
+    [`rooms/${code}/currentTurnIndex`]: currentTurnIndex,
+    [`rooms/${code}/direction`]: direction,
+    [`rooms/${code}/activeColor`]: activeColor,
+    [`rooms/${code}/pendingDrawCount`]: 0,
+    [`rooms/${code}/turnStartedAt`]: Date.now(),
+    [`rooms/${code}/unoGracePlayerId`]: null,
+    [`rooms/${code}/unoGraceUntil`]: 0,
+    [`rooms/${code}/drawnPrompt`]: null,
+    [`rooms/${code}/pendingWild`]: pendingWild,
+    [`rooms/${code}/roundSummary`]: null,
+    [`rooms/${code}/statusMessage`]: statusMessage,
+    [`rooms/${code}/statusIsPenalty`]: false,
+    [`rooms/${code}/lastEvent`]: makeEvent(sound, seatToast)
   };
 
-  ws.onerror = () => {
-    setOnlineStatus(
-      `Could not reach ${targetUrl}. Start "node server.js" first.`,
-      true
-    );
-  };
+  await update(ref(db), rootUpdates);
+}
 
-  ws.onclose = () => {
-    if (gameState.mode === 'online' && gameState.status !== 'menu') {
-      setStatusBanner('Disconnected from multiplayer server.', true);
-      if (gameState.status !== 'round_over') {
-        renderCenterArena();
+function drawFromOnlineArrays(deckArr, discardTopArr, discardUnderArr) {
+  if (deckArr.length === 0) {
+    if (discardUnderArr.length > 0) {
+      const recycled = discardUnderArr.splice(0, discardUnderArr.length);
+      recycled.forEach((c) => {
+        c.rotation = 0;
+      });
+      deckArr.push(...shuffleDeck(recycled));
+    } else if (discardTopArr.length > 1) {
+      const top = discardTopArr.pop();
+      const recycled = discardTopArr.splice(0, discardTopArr.length);
+      recycled.forEach((c) => {
+        c.rotation = 0;
+      });
+      discardTopArr.push(top);
+      deckArr.push(...shuffleDeck(recycled));
+    }
+  }
+  return deckArr.pop() || null;
+}
+
+function stepRoomIndex(len, fromIdx, steps, dir) {
+  return (((fromIdx + steps * dir) % len) + len) % len;
+}
+
+async function playOnlineCard(cardId, forcedIndex = null, forcedHand = null) {
+  if (runtime.online.isBusy) return;
+  const code = runtime.online.roomCode;
+  const room = runtime.online.roomData;
+  if (!code || !room || room.status !== 'playing') return;
+
+  const playerIdx = forcedIndex !== null ? forcedIndex : runtime.online.myPlayerIndex;
+  if (playerIdx !== room.currentTurnIndex) return;
+
+  const players = toArray(room.players);
+  const player = { ...players[playerIdx] };
+  const hand = (forcedHand || runtime.online.myHand).slice();
+  const cardIdx = hand.findIndex((c) => c.id === cardId);
+  if (cardIdx === -1) return;
+
+  const card = { ...hand[cardIdx] };
+  const discardTop = toArray(room.discardTop);
+  const discardUnder = toArray(room.discardUnder);
+  const topCard = discardTop[discardTop.length - 1];
+
+  if (!isValidMove(card, topCard, room.activeColor, room.pendingDrawCount || 0)) {
+    soundEngine.playInvalid();
+    setStatusBanner('Card does not match active color, value, or stack!', true);
+    renderCenterArena();
+    return;
+  }
+
+  runtime.online.isBusy = true;
+  try {
+    hand.splice(cardIdx, 1);
+    card.rotation = randomDiscardRotation();
+    discardTop.push(card);
+    while (discardTop.length > 5) {
+      discardUnder.push(discardTop.shift());
+    }
+
+    player.cardCount = hand.length;
+    if (hand.length !== 1) player.saidUno = false;
+    players[playerIdx] = player;
+
+    let activeColor = card.color !== 'wild' ? card.color : room.activeColor;
+    let direction = room.direction || 1;
+    let pendingDrawCount = room.pendingDrawCount || 0;
+    let deck = toArray(room.deck);
+    let nextTurn = room.currentTurnIndex;
+    let status = 'playing';
+    let pendingWild = null;
+    let unoGracePlayerId = room.unoGracePlayerId ?? null;
+    let unoGraceUntil = room.unoGraceUntil || 0;
+    let statusMessage = '';
+    let statusIsPenalty = false;
+    let sound = 'slide';
+    let seatToast = null;
+
+    const handWrites = {
+      [`privateHands/${code}/${player.id}`]: { cards: hand }
+    };
+
+    // Win condition
+    if (hand.length === 0) {
+      const allHandsSnap = await get(ref(db, `privateHands/${code}`));
+      const allHands = allHandsSnap.val() || {};
+      let pointsEarned = 0;
+      const rows = players.map((p) => {
+        const pCards = p.id === player.id ? [] : toArray(allHands[p.id]?.cards);
+        const handPts = pCards.reduce((sum, c) => sum + getCardPoints(c), 0);
+        if (p.id !== player.id) pointsEarned += handPts;
+        return {
+          id: p.id,
+          name: p.name,
+          avatar: p.avatar,
+          cardsLeft: pCards.length,
+          handPts,
+          score: p.id === player.id ? (p.score || 0) + pointsEarned : p.score || 0
+        };
+      });
+
+      player.score = (player.score || 0) + pointsEarned;
+      players[playerIdx] = player;
+
+      await update(ref(db), {
+        ...handWrites,
+        [`rooms/${code}/players`]: players,
+        [`rooms/${code}/discardTop`]: discardTop,
+        [`rooms/${code}/discardUnder`]: discardUnder,
+        [`rooms/${code}/activeColor`]: activeColor,
+        [`rooms/${code}/status`]: 'round_over',
+        [`rooms/${code}/drawnPrompt`]: null,
+        [`rooms/${code}/pendingWild`]: null,
+        [`rooms/${code}/roundSummary`]: {
+          winnerId: player.id,
+          winnerName: player.name,
+          pointsEarned,
+          rows
+        },
+        [`rooms/${code}/statusMessage`]: `${player.name} wins the round (+${pointsEarned} pts)!`,
+        [`rooms/${code}/statusIsPenalty`]: false,
+        [`rooms/${code}/lastEvent`]: makeEvent('win')
+      });
+      return;
+    }
+
+    const isWild = card.value === 'wild' || card.value === 'wild4';
+    if (hand.length === 1 && !isWild && !player.saidUno) {
+      unoGracePlayerId = player.id;
+      unoGraceUntil = Date.now() + 3000;
+    }
+
+    if (card.value === 'skip') {
+      const skipIdx = stepRoomIndex(players.length, playerIdx, 1, direction);
+      seatToast = { playerId: players[skipIdx].id, text: 'SKIPPED!' };
+      statusMessage = `${player.name} skipped ${players[skipIdx].name}!`;
+      nextTurn = stepRoomIndex(players.length, playerIdx, 2, direction);
+    } else if (card.value === 'reverse') {
+      direction *= -1;
+      if (players.length === 2) {
+        const otherIdx = stepRoomIndex(players.length, playerIdx, 1, direction);
+        seatToast = { playerId: players[otherIdx].id, text: 'SKIPPED!' };
+        statusMessage = `${player.name} reversed — plays again!`;
+        nextTurn = stepRoomIndex(players.length, playerIdx, 2, direction);
+      } else {
+        seatToast = { playerId: player.id, text: 'REVERSED!' };
+        statusMessage = `${player.name} reversed play direction!`;
+        nextTurn = stepRoomIndex(players.length, playerIdx, 1, direction);
       }
+    } else if (card.value === 'draw2') {
+      const res = await resolveOnlineDrawPenalty(
+        code,
+        players,
+        playerIdx,
+        direction,
+        pendingDrawCount,
+        room.houseRules?.stacking,
+        'draw2',
+        2,
+        deck,
+        discardTop,
+        discardUnder,
+        handWrites
+      );
+      pendingDrawCount = res.pendingDrawCount;
+      nextTurn = res.nextTurn;
+      statusMessage = res.statusMessage;
+      statusIsPenalty = res.statusIsPenalty;
+      sound = res.sound;
+      seatToast = res.seatToast;
+    } else if (isWild) {
+      if (forcedIndex !== null) {
+        // Offline auto-play chooses first color immediately
+        activeColor = COLORS[0];
+        if (card.value === 'wild4') {
+          const res = await resolveOnlineDrawPenalty(
+            code,
+            players,
+            playerIdx,
+            direction,
+            pendingDrawCount,
+            room.houseRules?.stacking,
+            'wild4',
+            4,
+            deck,
+            discardTop,
+            discardUnder,
+            handWrites
+          );
+          pendingDrawCount = res.pendingDrawCount;
+          nextTurn = res.nextTurn;
+          statusMessage = res.statusMessage;
+          statusIsPenalty = res.statusIsPenalty;
+          sound = res.sound;
+          seatToast = res.seatToast;
+        } else {
+          nextTurn = stepRoomIndex(players.length, playerIdx, 1, direction);
+          statusMessage = `${player.name} chose ${activeColor.toUpperCase()}.`;
+        }
+      } else {
+        status = 'awaiting_color';
+        pendingWild = { type: 'play', card, playerIndex: playerIdx };
+        statusMessage = `${player.name} is choosing a color...`;
+      }
+    } else {
+      nextTurn = stepRoomIndex(players.length, playerIdx, 1, direction);
+      statusMessage = `${players[nextTurn].name}'s turn`;
     }
+
+    await update(ref(db), {
+      ...handWrites,
+      [`rooms/${code}/players`]: players,
+      [`rooms/${code}/deck`]: deck,
+      [`rooms/${code}/discardTop`]: discardTop,
+      [`rooms/${code}/discardUnder`]: discardUnder,
+      [`rooms/${code}/activeColor`]: activeColor,
+      [`rooms/${code}/direction`]: direction,
+      [`rooms/${code}/pendingDrawCount`]: pendingDrawCount,
+      [`rooms/${code}/currentTurnIndex`]: nextTurn,
+      [`rooms/${code}/turnStartedAt`]: Date.now(),
+      [`rooms/${code}/status`]: status,
+      [`rooms/${code}/pendingWild`]: pendingWild,
+      [`rooms/${code}/drawnPrompt`]: null,
+      [`rooms/${code}/unoGracePlayerId`]: unoGracePlayerId,
+      [`rooms/${code}/unoGraceUntil`]: unoGraceUntil,
+      [`rooms/${code}/statusMessage`]: statusMessage,
+      [`rooms/${code}/statusIsPenalty`]: statusIsPenalty,
+      [`rooms/${code}/lastEvent`]: makeEvent(sound, seatToast)
+    });
+  } finally {
+    runtime.online.isBusy = false;
+  }
+}
+
+async function resolveOnlineDrawPenalty(
+  code,
+  players,
+  sourceIdx,
+  direction,
+  currentPending,
+  stackingEnabled,
+  cardValue,
+  amount,
+  deck,
+  discardTop,
+  discardUnder,
+  handWrites
+) {
+  const newPenalty = currentPending + amount;
+  const nextIdx = stepRoomIndex(players.length, sourceIdx, 1, direction);
+  const nextPlayer = { ...players[nextIdx] };
+  const nextSnap = await get(ref(db, `privateHands/${code}/${nextPlayer.id}`));
+  const nextHand = toArray(nextSnap.val()?.cards);
+
+  if (stackingEnabled && nextHand.some((c) => c.value === cardValue)) {
+    return {
+      pendingDrawCount: newPenalty,
+      nextTurn: nextIdx,
+      statusMessage: `${players[sourceIdx].name} stacked! ${nextPlayer.name} must stack or draw +${newPenalty}.`,
+      statusIsPenalty: true,
+      sound: 'slide',
+      seatToast: { playerId: players[sourceIdx].id, text: `+${amount} STACK!` }
+    };
+  }
+
+  for (let i = 0; i < newPenalty; i++) {
+    const drawn = drawFromOnlineArrays(deck, discardTop, discardUnder);
+    if (!drawn) break;
+    nextHand.push(drawn);
+  }
+  nextPlayer.cardCount = nextHand.length;
+  if (nextHand.length !== 1) nextPlayer.saidUno = false;
+  players[nextIdx] = nextPlayer;
+  handWrites[`privateHands/${code}/${nextPlayer.id}`] = { cards: nextHand };
+
+  return {
+    pendingDrawCount: 0,
+    nextTurn: stepRoomIndex(players.length, sourceIdx, 2, direction),
+    statusMessage: `${nextPlayer.name} drew +${newPenalty} cards and lost their turn!`,
+    statusIsPenalty: true,
+    sound: 'penalty',
+    seatToast: { playerId: nextPlayer.id, text: `+${newPenalty}!` }
   };
 }
 
-function applyOnlineRoomState(room, eventSound, seatToast) {
+async function pickOnlineWildColor(color) {
+  if (runtime.online.isBusy) return;
+  const code = runtime.online.roomCode;
+  const room = runtime.online.roomData;
+  if (!code || !room || room.status !== 'awaiting_color' || !room.pendingWild) return;
+  if (room.pendingWild.playerIndex !== runtime.online.myPlayerIndex) return;
+
+  runtime.online.isBusy = true;
+  try {
+    const players = toArray(room.players);
+    const { type, card, playerIndex } = room.pendingWild;
+    const player = players[playerIndex];
+
+    if (type === 'initial') {
+      await update(ref(db, `rooms/${code}`), {
+        activeColor: color,
+        status: 'playing',
+        pendingWild: null,
+        turnStartedAt: Date.now(),
+        statusMessage: `${player.name} chose ${color.toUpperCase()}.`,
+        statusIsPenalty: false,
+        lastEvent: makeEvent('slide', { playerId: player.id, text: color.toUpperCase() })
+      });
+      return;
+    }
+
+    let unoGracePlayerId = room.unoGracePlayerId ?? null;
+    let unoGraceUntil = room.unoGraceUntil || 0;
+    if (runtime.online.myHand.length === 1 && !player.saidUno) {
+      unoGracePlayerId = player.id;
+      unoGraceUntil = Date.now() + 3000;
+    }
+
+    if (card.value === 'wild4') {
+      const deck = toArray(room.deck);
+      const discardTop = toArray(room.discardTop);
+      const discardUnder = toArray(room.discardUnder);
+      const handWrites = {};
+      const res = await resolveOnlineDrawPenalty(
+        code,
+        players,
+        playerIndex,
+        room.direction || 1,
+        room.pendingDrawCount || 0,
+        room.houseRules?.stacking,
+        'wild4',
+        4,
+        deck,
+        discardTop,
+        discardUnder,
+        handWrites
+      );
+      await update(ref(db), {
+        ...handWrites,
+        [`rooms/${code}/players`]: players,
+        [`rooms/${code}/deck`]: deck,
+        [`rooms/${code}/discardTop`]: discardTop,
+        [`rooms/${code}/discardUnder`]: discardUnder,
+        [`rooms/${code}/activeColor`]: color,
+        [`rooms/${code}/status`]: 'playing',
+        [`rooms/${code}/pendingWild`]: null,
+        [`rooms/${code}/pendingDrawCount`]: res.pendingDrawCount,
+        [`rooms/${code}/currentTurnIndex`]: res.nextTurn,
+        [`rooms/${code}/turnStartedAt`]: Date.now(),
+        [`rooms/${code}/unoGracePlayerId`]: unoGracePlayerId,
+        [`rooms/${code}/unoGraceUntil`]: unoGraceUntil,
+        [`rooms/${code}/statusMessage`]: res.statusMessage,
+        [`rooms/${code}/statusIsPenalty`]: res.statusIsPenalty,
+        [`rooms/${code}/lastEvent`]: makeEvent(res.sound, res.seatToast)
+      });
+    } else {
+      const nextTurn = stepRoomIndex(
+        players.length,
+        playerIndex,
+        1,
+        room.direction || 1
+      );
+      await update(ref(db, `rooms/${code}`), {
+        activeColor: color,
+        status: 'playing',
+        pendingWild: null,
+        currentTurnIndex: nextTurn,
+        turnStartedAt: Date.now(),
+        unoGracePlayerId,
+        unoGraceUntil,
+        statusMessage: `${player.name} set color to ${color.toUpperCase()}.`,
+        statusIsPenalty: false,
+        lastEvent: makeEvent('slide', { playerId: player.id, text: color.toUpperCase() })
+      });
+    }
+  } finally {
+    runtime.online.isBusy = false;
+  }
+}
+
+async function drawOnlineCard(forcedIndex = null, forcedHand = null) {
+  if (runtime.online.isBusy) return;
+  const code = runtime.online.roomCode;
+  const room = runtime.online.roomData;
+  if (!code || !room || room.status !== 'playing') return;
+
+  const playerIdx = forcedIndex !== null ? forcedIndex : runtime.online.myPlayerIndex;
+  if (playerIdx !== room.currentTurnIndex) return;
+
+  runtime.online.isBusy = true;
+  try {
+    const players = toArray(room.players);
+    const player = { ...players[playerIdx] };
+    const hand = (forcedHand || runtime.online.myHand).slice();
+    const deck = toArray(room.deck);
+    const discardTop = toArray(room.discardTop);
+    const discardUnder = toArray(room.discardUnder);
+    const topCard = discardTop[discardTop.length - 1];
+    const dir = room.direction || 1;
+    const pending = room.pendingDrawCount || 0;
+
+    if (pending > 0) {
+      for (let i = 0; i < pending; i++) {
+        const c = drawFromOnlineArrays(deck, discardTop, discardUnder);
+        if (!c) break;
+        hand.push(c);
+      }
+      player.cardCount = hand.length;
+      if (hand.length !== 1) player.saidUno = false;
+      players[playerIdx] = player;
+      const nextTurn = stepRoomIndex(players.length, playerIdx, 1, dir);
+
+      await update(ref(db), {
+        [`privateHands/${code}/${player.id}`]: { cards: hand },
+        [`rooms/${code}/players`]: players,
+        [`rooms/${code}/deck`]: deck,
+        [`rooms/${code}/discardTop`]: discardTop,
+        [`rooms/${code}/discardUnder`]: discardUnder,
+        [`rooms/${code}/pendingDrawCount`]: 0,
+        [`rooms/${code}/currentTurnIndex`]: nextTurn,
+        [`rooms/${code}/turnStartedAt`]: Date.now(),
+        [`rooms/${code}/drawnPrompt`]: null,
+        [`rooms/${code}/statusMessage`]: `${player.name} absorbed +${pending} penalty cards.`,
+        [`rooms/${code}/statusIsPenalty`]: true,
+        [`rooms/${code}/lastEvent`]: makeEvent('penalty', {
+          playerId: player.id,
+          text: `+${pending}!`
+        })
+      });
+      return;
+    }
+
+    if (room.houseRules?.drawUntilPlayable && forcedIndex === null) {
+      let drawn = 0;
+      let playable = null;
+      while (drawn < 108) {
+        const c = drawFromOnlineArrays(deck, discardTop, discardUnder);
+        if (!c) break;
+        hand.push(c);
+        drawn += 1;
+        if (isValidMove(c, topCard, room.activeColor, 0)) {
+          playable = c;
+          break;
+        }
+      }
+      player.cardCount = hand.length;
+      if (hand.length !== 1) player.saidUno = false;
+      players[playerIdx] = player;
+
+      if (playable) {
+        await update(ref(db), {
+          [`privateHands/${code}/${player.id}`]: { cards: hand },
+          [`rooms/${code}/players`]: players,
+          [`rooms/${code}/deck`]: deck,
+          [`rooms/${code}/discardTop`]: discardTop,
+          [`rooms/${code}/discardUnder`]: discardUnder,
+          [`rooms/${code}/turnStartedAt`]: Date.now(),
+          [`rooms/${code}/drawnPrompt`]: { playerId: player.id, card: playable },
+          [`rooms/${code}/statusMessage`]: `${player.name} drew ${drawn} card${drawn > 1 ? 's' : ''} — playable card found!`,
+          [`rooms/${code}/statusIsPenalty`]: false,
+          [`rooms/${code}/lastEvent`]: makeEvent('slide', {
+            playerId: player.id,
+            text: `DREW ${drawn}`
+          })
+        });
+      } else {
+        const nextTurn = stepRoomIndex(players.length, playerIdx, 1, dir);
+        await update(ref(db), {
+          [`privateHands/${code}/${player.id}`]: { cards: hand },
+          [`rooms/${code}/players`]: players,
+          [`rooms/${code}/deck`]: deck,
+          [`rooms/${code}/discardTop`]: discardTop,
+          [`rooms/${code}/discardUnder`]: discardUnder,
+          [`rooms/${code}/currentTurnIndex`]: nextTurn,
+          [`rooms/${code}/turnStartedAt`]: Date.now(),
+          [`rooms/${code}/drawnPrompt`]: null,
+          [`rooms/${code}/statusMessage`]: `${player.name} drew ${drawn} with no playable card.`,
+          [`rooms/${code}/statusIsPenalty`]: false,
+          [`rooms/${code}/lastEvent`]: makeEvent('slide', {
+            playerId: player.id,
+            text: `DREW ${drawn}`
+          })
+        });
+      }
+      return;
+    }
+
+    const card = drawFromOnlineArrays(deck, discardTop, discardUnder);
+    if (!card) {
+      const nextTurn = stepRoomIndex(players.length, playerIdx, 1, dir);
+      await update(ref(db, `rooms/${code}`), {
+        currentTurnIndex: nextTurn,
+        turnStartedAt: Date.now(),
+        statusMessage: 'Deck empty — turn passed.',
+        statusIsPenalty: false,
+        lastEvent: makeEvent()
+      });
+      return;
+    }
+
+    hand.push(card);
+    player.cardCount = hand.length;
+    if (hand.length !== 1) player.saidUno = false;
+    players[playerIdx] = player;
+
+    if (forcedIndex === null && isValidMove(card, topCard, room.activeColor, 0)) {
+      await update(ref(db), {
+        [`privateHands/${code}/${player.id}`]: { cards: hand },
+        [`rooms/${code}/players`]: players,
+        [`rooms/${code}/deck`]: deck,
+        [`rooms/${code}/discardTop`]: discardTop,
+        [`rooms/${code}/discardUnder`]: discardUnder,
+        [`rooms/${code}/turnStartedAt`]: Date.now(),
+        [`rooms/${code}/drawnPrompt`]: { playerId: player.id, card },
+        [`rooms/${code}/statusMessage`]: `${player.name} drew a playable card!`,
+        [`rooms/${code}/statusIsPenalty`]: false,
+        [`rooms/${code}/lastEvent`]: makeEvent('slide')
+      });
+    } else {
+      const nextTurn = stepRoomIndex(players.length, playerIdx, 1, dir);
+      await update(ref(db), {
+        [`privateHands/${code}/${player.id}`]: { cards: hand },
+        [`rooms/${code}/players`]: players,
+        [`rooms/${code}/deck`]: deck,
+        [`rooms/${code}/discardTop`]: discardTop,
+        [`rooms/${code}/discardUnder`]: discardUnder,
+        [`rooms/${code}/currentTurnIndex`]: nextTurn,
+        [`rooms/${code}/turnStartedAt`]: Date.now(),
+        [`rooms/${code}/drawnPrompt`]: null,
+        [`rooms/${code}/statusMessage`]: `${player.name} drew 1 card and passed.`,
+        [`rooms/${code}/statusIsPenalty`]: false,
+        [`rooms/${code}/lastEvent`]: makeEvent('slide', {
+          playerId: player.id,
+          text: 'PASS'
+        })
+      });
+    }
+  } finally {
+    runtime.online.isBusy = false;
+  }
+}
+
+async function keepOnlineDrawnCard() {
+  const code = runtime.online.roomCode;
+  const room = runtime.online.roomData;
+  if (!code || !room || room.status !== 'playing') return;
+  const playerIdx = runtime.online.myPlayerIndex;
+  if (playerIdx !== room.currentTurnIndex) return;
+
+  const players = toArray(room.players);
+  const player = players[playerIdx];
+  const nextTurn = stepRoomIndex(players.length, playerIdx, 1, room.direction || 1);
+  await update(ref(db, `rooms/${code}`), {
+    drawnPrompt: null,
+    currentTurnIndex: nextTurn,
+    turnStartedAt: Date.now(),
+    statusMessage: `${player.name} kept the drawn card and passed.`,
+    statusIsPenalty: false,
+    lastEvent: makeEvent(null, { playerId: player.id, text: 'KEPT' })
+  });
+}
+
+async function callOnlineUno() {
+  const code = runtime.online.roomCode;
+  const room = runtime.online.roomData;
+  if (!code || !room || room.status !== 'playing') return;
+
+  const idx = runtime.online.myPlayerIndex;
+  const players = toArray(room.players);
+  const player = players[idx];
+  const handLen = runtime.online.myHand.length;
+  const canArm = idx === room.currentTurnIndex && handLen === 2;
+  const canCall = handLen === 1 && !player.saidUno;
+  if (!canArm && !canCall) return;
+
+  const updates = {
+    [`rooms/${code}/players/${idx}/saidUno`]: true,
+    [`rooms/${code}/statusMessage`]: `${player.name} shouted UNO!`,
+    [`rooms/${code}/statusIsPenalty`]: false,
+    [`rooms/${code}/lastEvent`]: makeEvent('uno', { playerId: player.id, text: 'UNO!' })
+  };
+  if (room.unoGracePlayerId === player.id) {
+    updates[`rooms/${code}/unoGracePlayerId`] = null;
+    updates[`rooms/${code}/unoGraceUntil`] = 0;
+  }
+  await update(ref(db), updates);
+}
+
+async function catchOnlineUno(targetPlayerId) {
+  const code = runtime.online.roomCode;
+  const room = runtime.online.roomData;
+  if (!code || !room || (room.status !== 'playing' && room.status !== 'awaiting_color')) {
+    return;
+  }
+
+  const players = toArray(room.players);
+  const targetIdx = players.findIndex((p) => p.id === Number(targetPlayerId));
+  if (targetIdx === -1) return;
+
+  const target = { ...players[targetIdx] };
+  const inGrace =
+    room.unoGracePlayerId === target.id && Date.now() < (room.unoGraceUntil || 0);
+  if (target.cardCount !== 1 || target.saidUno || inGrace) return;
+
+  const handSnap = await get(ref(db, `privateHands/${code}/${target.id}`));
+  const targetHand = toArray(handSnap.val()?.cards);
+  const deck = toArray(room.deck);
+  const discardTop = toArray(room.discardTop);
+  const discardUnder = toArray(room.discardUnder);
+
+  for (let i = 0; i < 2; i++) {
+    const c = drawFromOnlineArrays(deck, discardTop, discardUnder);
+    if (!c) break;
+    targetHand.push(c);
+  }
+  target.cardCount = targetHand.length;
+  target.saidUno = false;
+  players[targetIdx] = target;
+
+  const caller = players[runtime.online.myPlayerIndex];
+  await update(ref(db), {
+    [`privateHands/${code}/${target.id}`]: { cards: targetHand },
+    [`rooms/${code}/players`]: players,
+    [`rooms/${code}/deck`]: deck,
+    [`rooms/${code}/discardTop`]: discardTop,
+    [`rooms/${code}/discardUnder`]: discardUnder,
+    [`rooms/${code}/unoGracePlayerId`]: null,
+    [`rooms/${code}/unoGraceUntil`]: 0,
+    [`rooms/${code}/statusMessage`]: `${caller?.name || 'Someone'} caught ${target.name}! +2 penalty cards.`,
+    [`rooms/${code}/statusIsPenalty`]: true,
+    [`rooms/${code}/lastEvent`]: makeEvent('penalty', {
+      playerId: target.id,
+      text: 'CAUGHT! +2'
+    })
+  });
+}
+
+async function leaveOnlineRoom() {
+  const code = runtime.online.roomCode;
+  const room = runtime.online.roomData;
+  const myId = runtime.online.myPlayerId;
+  cleanupOnlineSession();
+
+  if (!code || !room) return;
+  try {
+    const players = toArray(room.players);
+    const idx = players.findIndex((p) => p.id === myId);
+    if (idx === -1) return;
+
+    if (room.status === 'lobby') {
+      players.splice(idx, 1);
+      await remove(ref(db, `privateHands/${code}/${myId}`));
+      if (players.length === 0) {
+        await remove(ref(db, `rooms/${code}`));
+        await remove(ref(db, `privateHands/${code}`));
+        return;
+      }
+      let nextHostId = room.hostId;
+      if (myId === room.hostId) {
+        nextHostId = players[0].id;
+        players[0] = { ...players[0], isHost: true, ready: true };
+      }
+      await update(ref(db, `rooms/${code}`), {
+        hostId: nextHostId,
+        players,
+        lastEvent: makeEvent()
+      });
+      return;
+    }
+
+    players[idx] = { ...players[idx], connected: false };
+    const nextOnline = players.find((p) => p.connected);
+    if (!nextOnline) {
+      await remove(ref(db, `rooms/${code}`));
+      await remove(ref(db, `privateHands/${code}`));
+      return;
+    }
+
+    let nextHostId = room.hostId;
+    if (myId === room.hostId) {
+      nextHostId = nextOnline.id;
+    }
+    await update(ref(db, `rooms/${code}`), {
+      hostId: nextHostId,
+      players,
+      statusMessage: `${players[idx].name} left the match (auto-play active).`,
+      statusIsPenalty: true,
+      lastEvent: makeEvent()
+    });
+  } catch (_) {
+    // Ignore cleanup errors on exit
+  }
+}
+
+function applyFirebaseRoomState(room) {
+  runtime.online.roomData = room;
+  const rawPlayers = toArray(room.players);
+  const myIdx = rawPlayers.findIndex((p) => p.id === runtime.online.myPlayerId);
+  if (myIdx !== -1) {
+    if (runtime.online.myPlayerIndex !== myIdx) {
+      runtime.online.myPlayerIndex = myIdx;
+      registerPlayerDisconnectHook(room.code, myIdx);
+    } else {
+      runtime.online.myPlayerIndex = myIdx;
+    }
+  }
+
   gameState.mode = 'online';
   gameState.houseRules = {
     stacking: Boolean(room.houseRules?.stacking),
     drawUntilPlayable: Boolean(room.houseRules?.drawUntilPlayable)
   };
-  gameState.playerCount = room.players.length;
-  gameState.players = room.players.map((p) => ({
+  gameState.playerCount = rawPlayers.length;
+  gameState.players = rawPlayers.map((p, idx) => ({
     id: p.id,
     name: p.name,
     avatar: p.avatar,
-    isHost: p.isHost,
-    connected: p.connected,
+    isHost: p.id === room.hostId,
+    ready: Boolean(p.ready),
+    connected: p.connected !== false,
     isBot: false,
-    cardCount: p.cardCount,
-    hand: Array.isArray(p.hand) ? p.hand : [],
+    cardCount: typeof p.cardCount === 'number' ? p.cardCount : 0,
+    hand: idx === runtime.online.myPlayerIndex ? runtime.online.myHand : [],
     saidUno: Boolean(p.saidUno),
     score: p.score || 0
   }));
-  gameState.discardPile = Array.isArray(room.discardTop) ? room.discardTop : [];
-  gameState.currentTurnIndex = room.currentTurnIndex || 0;
-  gameState.direction = room.direction || 1;
+  gameState.discardPile = toArray(room.discardTop);
+  gameState.currentTurnIndex = Number(room.currentTurnIndex) || 0;
+  gameState.direction = Number(room.direction) || 1;
   gameState.activeColor = room.activeColor || 'red';
-  gameState.pendingDrawCount = room.pendingDrawCount || 0;
-  gameState.turnTimer = typeof room.turnTimer === 'number' ? room.turnTimer : 20;
+  gameState.pendingDrawCount = Number(room.pendingDrawCount) || 0;
   gameState.status = room.status === 'lobby' ? 'menu' : room.status;
 
   runtime.online.roomCode = room.code;
   runtime.online.hostId = room.hostId;
-  runtime.online.myPlayerId = room.myPlayerId;
-  runtime.online.myPlayerIndex = room.myPlayerIndex || 0;
-  runtime.online.maxPlayers = room.maxPlayers || 4;
-  runtime.online.deckCount = typeof room.deckCount === 'number' ? room.deckCount : 0;
-  runtime.unoGracePlayerId =
-    room.unoGracePlayerId === undefined ? null : room.unoGracePlayerId;
+  runtime.online.maxPlayers = Number(room.maxPlayers) || 4;
+  runtime.online.deckCount = toArray(room.deck).length;
+
+  // UNO 3-second grace window
+  const now = Date.now();
+  const inGrace =
+    room.unoGracePlayerId !== null &&
+    room.unoGracePlayerId !== undefined &&
+    now < (room.unoGraceUntil || 0);
+  runtime.unoGracePlayerId = inGrace ? room.unoGracePlayerId : null;
+  if (runtime.online.graceRenderTimeout) {
+    clearTimeout(runtime.online.graceRenderTimeout);
+    runtime.online.graceRenderTimeout = null;
+  }
+  if (inGrace) {
+    runtime.online.graceRenderTimeout = setTimeout(() => {
+      runtime.unoGracePlayerId = null;
+      if (gameState.status !== 'menu' && gameState.status !== 'round_over') {
+        renderAll();
+      }
+    }, Math.max(50, (room.unoGraceUntil || 0) - now + 40));
+  }
 
   setStatusBanner(room.statusMessage || '', Boolean(room.statusIsPenalty));
 
-  if (room.drawnPromptCard) {
+  if (
+    room.drawnPrompt &&
+    room.drawnPrompt.playerId === runtime.online.myPlayerId &&
+    room.drawnPrompt.card
+  ) {
     runtime.drawnPrompt = {
       playerIndex: runtime.online.myPlayerIndex,
-      card: room.drawnPromptCard
+      card: room.drawnPrompt.card
     };
   } else {
     runtime.drawnPrompt = null;
   }
 
-  if (seatToast && seatToast.text) {
-    showSeatToast(seatToast.playerId, seatToast.text);
+  // Trigger audio/toast once per unique event ID
+  const ev = room.lastEvent;
+  if (ev && ev.id && ev.id !== runtime.online.lastEventId) {
+    runtime.online.lastEventId = ev.id;
+    if (ev.seatToast && ev.seatToast.text) {
+      showSeatToast(ev.seatToast.playerId, ev.seatToast.text);
+    }
+    if (ev.sound === 'slide') soundEngine.playCardSlide();
+    else if (ev.sound === 'penalty') soundEngine.playPenalty();
+    else if (ev.sound === 'uno') soundEngine.playUnoShout();
+    else if (ev.sound === 'win') soundEngine.playWin();
   }
-
-  if (eventSound === 'slide') soundEngine.playCardSlide();
-  else if (eventSound === 'penalty') soundEngine.playPenalty();
-  else if (eventSound === 'uno') soundEngine.playUnoShout();
-  else if (eventSound === 'win') soundEngine.playWin();
 
   if (room.status === 'lobby') {
     setOnlineStatus('');
-    renderOnlineLobby(room);
+    if (runtime.online.uiTimerInterval) {
+      clearInterval(runtime.online.uiTimerInterval);
+      runtime.online.uiTimerInterval = null;
+    }
+    renderOnlineLobby(room, rawPlayers);
     return;
   }
 
@@ -1937,10 +2943,31 @@ function applyOnlineRoomState(room, eventSound, seatToast) {
 
   const isMyWildPick =
     room.status === 'awaiting_color' &&
-    room.currentTurnIndex === runtime.online.myPlayerIndex;
+    gameState.currentTurnIndex === runtime.online.myPlayerIndex;
   dom.colorPickerModal.hidden = !isMyWildPick;
 
+  // Sync live 20s turn timer
+  syncOnlineTurnTimer(room);
   renderAll();
+
+  // Auto-play disconnected player's turn if I am the coordinator (lowest connected player)
+  if (runtime.online.autoPlayTimeout) {
+    clearTimeout(runtime.online.autoPlayTimeout);
+    runtime.online.autoPlayTimeout = null;
+  }
+  const activePlayer = gameState.players[gameState.currentTurnIndex];
+  const firstConnected = gameState.players.find((p) => p.connected);
+  if (
+    room.status === 'playing' &&
+    activePlayer &&
+    !activePlayer.connected &&
+    firstConnected &&
+    firstConnected.id === runtime.online.myPlayerId
+  ) {
+    runtime.online.autoPlayTimeout = setTimeout(() => {
+      runOfflinePlayerFallback(room.code, gameState.currentTurnIndex, activePlayer.id);
+    }, 1200);
+  }
 
   if (room.status === 'round_over' && room.roundSummary) {
     renderOnlineRoundOver(room.roundSummary);
@@ -1950,22 +2977,81 @@ function applyOnlineRoomState(room, eventSound, seatToast) {
   }
 }
 
-function renderOnlineLobby(room) {
+function syncOnlineTurnTimer(room) {
+  if (runtime.online.uiTimerInterval) {
+    clearInterval(runtime.online.uiTimerInterval);
+    runtime.online.uiTimerInterval = null;
+  }
+  const startedAt = room.turnStartedAt || Date.now();
+  const updateClock = () => {
+    const elapsed = Math.floor((Date.now() - startedAt) / 1000);
+    gameState.turnTimer = Math.max(0, 20 - elapsed);
+    if (gameState.status === 'playing') {
+      renderTopHud();
+      if (
+        gameState.turnTimer <= 0 &&
+        gameState.currentTurnIndex === runtime.online.myPlayerIndex &&
+        !runtime.online.isBusy
+      ) {
+        clearInterval(runtime.online.uiTimerInterval);
+        runtime.online.uiTimerInterval = null;
+        if (runtime.drawnPrompt) {
+          runtime.drawnPrompt = null;
+          keepOnlineDrawnCard();
+        } else {
+          drawOnlineCard();
+        }
+      }
+    }
+  };
+  updateClock();
+  if (room.status === 'playing') {
+    runtime.online.uiTimerInterval = setInterval(updateClock, 1000);
+  }
+}
+
+async function runOfflinePlayerFallback(code, turnIdx, offlinePlayerId) {
+  const room = runtime.online.roomData;
+  if (!room || room.code !== code || room.status !== 'playing') return;
+  if (room.currentTurnIndex !== turnIdx) return;
+
+  const snap = await get(ref(db, `privateHands/${code}/${offlinePlayerId}`));
+  const offlineHand = toArray(snap.val()?.cards);
+  const topCard = toArray(room.discardTop).slice(-1)[0];
+  const valid = offlineHand.filter((c) =>
+    isValidMove(c, topCard, room.activeColor, room.pendingDrawCount || 0)
+  );
+  if (valid.length > 0) {
+    await playOnlineCard(valid[0].id, turnIdx, offlineHand);
+  } else {
+    await drawOnlineCard(turnIdx, offlineHand);
+  }
+}
+
+function renderOnlineLobby(room, players) {
   dom.lobbyRoomCode.textContent = room.code;
+  const maxPlayers = Number(room.maxPlayers) || 4;
   const rulesText = [
-    `Max ${room.maxPlayers} Players`,
+    `Max ${maxPlayers} Players`,
     room.houseRules?.stacking ? 'Stacking ON' : 'Stacking OFF',
     room.houseRules?.drawUntilPlayable ? 'Draw Until Playable' : 'Draw 1'
   ];
   dom.lobbyRulesSummary.textContent = rulesText.join(' • ');
 
   const rows = [];
-  for (let i = 0; i < room.maxPlayers; i++) {
-    const p = room.players[i];
+  for (let i = 0; i < maxPlayers; i++) {
+    const p = players[i];
     if (p) {
       const tags = [];
       if (p.id === room.hostId) tags.push('<span class="lobby-tag">HOST</span>');
-      if (p.id === room.myPlayerId) tags.push('<span class="lobby-tag tag-you">YOU</span>');
+      if (p.id === runtime.online.myPlayerId) {
+        tags.push('<span class="lobby-tag tag-you">YOU</span>');
+      }
+      tags.push(
+        p.ready
+          ? '<span class="lobby-tag tag-ready">READY</span>'
+          : '<span class="lobby-tag tag-wait">WAITING</span>'
+      );
       rows.push(`
         <div class="lobby-player-row">
           <span>${p.avatar} ${escapeHtml(p.name)}</span>
@@ -1983,15 +3069,22 @@ function renderOnlineLobby(room) {
   }
   dom.lobbyPlayersList.innerHTML = rows.join('');
 
-  const isHost = room.myPlayerId === room.hostId;
+  const isHost = runtime.online.myPlayerId === room.hostId;
+  const me = players[runtime.online.myPlayerIndex];
   dom.lobbyStartBtn.hidden = !isHost;
-  dom.lobbyStartBtn.disabled = room.players.length < 2;
+  dom.lobbyStartBtn.disabled = players.length < 2;
+  dom.lobbyReadyBtn.hidden = isHost;
+  if (!isHost && me) {
+    dom.lobbyReadyBtn.textContent = me.ready ? 'Ready ✓' : 'Ready Up';
+    dom.lobbyReadyBtn.classList.toggle('btn-ready-on', Boolean(me.ready));
+  }
   dom.lobbyWaitingMsg.hidden = isHost;
   dom.onlineLobbyModal.hidden = false;
 }
 
 function renderOnlineRoundOver(summary) {
-  const stamp = `${summary.winnerId}-${summary.pointsEarned}-${summary.rows.map((r) => r.score).join(',')}`;
+  const rows = toArray(summary.rows);
+  const stamp = `${summary.winnerId}-${summary.pointsEarned}-${rows.map((r) => r.score).join(',')}`;
   if (runtime.online.lastSummaryStamp !== stamp) {
     runtime.online.lastSummaryStamp = stamp;
     runtime.stats.gamesPlayed += 1;
@@ -2005,7 +3098,7 @@ function renderOnlineRoundOver(summary) {
 
   dom.roundWinnerTitle.textContent = `${summary.winnerName} Wins the Round!`;
   dom.roundPointsEarned.textContent = `+${summary.pointsEarned} points earned`;
-  dom.roundScoreTbody.innerHTML = summary.rows
+  dom.roundScoreTbody.innerHTML = rows
     .map((row) => {
       const isWinner = row.id === summary.winnerId;
       return `
@@ -2029,8 +3122,6 @@ function renderOnlineRoundOver(summary) {
    15. EVENT LISTENERS & MENU BINDINGS
 ========================================================= */
 function setupEventListeners() {
-  dom.wsServerUrl.value = getDefaultWsUrl();
-
   // Mode selector
   document.querySelectorAll('[data-mode]').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -2093,17 +3184,12 @@ function setupEventListeners() {
     startNewMatch(false);
   });
 
-  // Online room creation & joining
+  // Online room creation, joining & lobby controls
   dom.createRoomBtn.addEventListener('click', () => {
     gameState.houseRules.stacking = dom.ruleStacking.checked;
     gameState.houseRules.drawUntilPlayable = dom.ruleDrawUntil.checked;
     const name = (dom.onlinePlayerName.value || '').trim() || 'Player';
-    connectAndSendOnline({
-      type: 'create_room',
-      name,
-      maxPlayers: gameState.playerCount,
-      houseRules: gameState.houseRules
-    });
+    createOnlineRoom(name, gameState.playerCount, gameState.houseRules);
   });
 
   dom.joinRoomBtn.addEventListener('click', () => {
@@ -2113,11 +3199,7 @@ function setupEventListeners() {
       return;
     }
     const name = (dom.onlinePlayerName.value || '').trim() || 'Player';
-    connectAndSendOnline({
-      type: 'join_room',
-      name,
-      roomCode: code
-    });
+    joinOnlineRoom(name, code);
   });
 
   dom.copyRoomCodeBtn.addEventListener('click', () => {
@@ -2133,7 +3215,11 @@ function setupEventListeners() {
   });
 
   dom.lobbyStartBtn.addEventListener('click', () => {
-    sendOnlineMessage({ type: 'start_match' });
+    startOnlineRound(false);
+  });
+
+  dom.lobbyReadyBtn.addEventListener('click', () => {
+    toggleLobbyReady();
   });
 
   dom.lobbyLeaveBtn.addEventListener('click', () => {
@@ -2189,7 +3275,7 @@ function setupEventListeners() {
   // Round Over Modal actions
   dom.nextRoundBtn.addEventListener('click', () => {
     if (gameState.mode === 'online') {
-      sendOnlineMessage({ type: 'next_round' });
+      startOnlineRound(true);
     } else {
       startNewMatch(true);
     }

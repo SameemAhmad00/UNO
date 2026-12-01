@@ -64,10 +64,7 @@
         <!-- Online Multiplayer Panel (shown only when mode === 'online') -->
         <div class="config-group online-panel" id="online-setup-group" hidden>
           <label class="config-label" for="online-player-name">Online Lobby</label>
-          <div class="online-inputs">
-            <input type="text" id="online-player-name" class="text-input" maxlength="18" placeholder="Your nickname (e.g. Alex)" value="Player" />
-            <input type="text" id="ws-server-url" class="text-input text-input-sm" placeholder="ws://localhost:3000" aria-label="WebSocket Server URL" />
-          </div>
+          <input type="text" id="online-player-name" class="text-input" maxlength="18" placeholder="Your nickname (e.g. Alex)" value="Player" />
           <div class="online-room-actions">
             <button type="button" id="create-room-btn" class="btn-primary">Create Room</button>
             <div class="join-room-row">
@@ -352,6 +349,7 @@
       <p id="lobby-waiting-msg" class="waiting-hint" hidden>Waiting for host to start the match...</p>
       <div class="modal-actions">
         <button type="button" id="lobby-start-btn" class="btn-primary">Start Match</button>
+        <button type="button" id="lobby-ready-btn" class="btn-primary" hidden>Ready Up</button>
         <button type="button" id="lobby-leave-btn" class="btn-secondary">Leave Room</button>
       </div>
     </div>
@@ -386,6 +384,6 @@
     </div>
   </div>
 
-  <script src="script.js"></script>
+  <script type="module" src="script.js"></script>
 </body>
 </html>
